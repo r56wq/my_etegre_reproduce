@@ -18,12 +18,13 @@ def parse_arguments():
     parser = argparse.ArgumentParser()
 
     parser.add_argument('--config', type=str, default="./config/scientific.yaml")
+    parser.add_argument('--single_gpu_id', type=str, default=None)
 
     args, unknown_args = parser.parse_known_args()
     return args, unknown_args
 
 
-def train(config, verbose=True, rank=0):
+def train(config, verbose=True):
     init_seed(config['seed'], config['reproducibility'])
     init_logger(config)
 
@@ -122,28 +123,30 @@ if __name__=="__main__":
     config.update(yaml.safe_load(open(args.config, 'r')))
     config.update(command_line_configs)
 
-    world_size = int(os.environ.get("WORLD_SIZE", 1))
-    local_rank = int(os.environ.get("LOCAL_RANK", 0))
-
     dataset = config['dataset']
     
     local_time = get_local_time()
     config['device'], config['use_ddp'] = init_device()
     accelerator = Accelerator()
+    if accelerator.num_processes != 1:
+        raise RuntimeError(
+            "ETEGRec is configured for single-GPU runs only. "
+            "Launch with `python main.py` or `bash run.sh`, not multi-process accelerate."
+        )
 
-    # gather all the config and set the checkpoint name
-    all_run_local_time = accelerator.gather_for_metrics([local_time])
-    config['run_local_time'] = all_run_local_time[0]
+    config['run_local_time'] = local_time
+    if args.single_gpu_id is not None:
+        config['single_gpu_id'] = args.single_gpu_id
 
     ckpt_name = get_file_name(config)
 
     config['save_path'] =f'./myckpt/{dataset}/{ckpt_name}'
     
     config = convert_config_dict(config)
-    config['accelerator'] = Accelerator()
+    config['accelerator'] = accelerator
     
         
-    train(config, verbose=local_rank==0, rank=local_rank)
+    train(config, verbose=True)
 
     
 

@@ -4,7 +4,10 @@ import os
 import pickle
 import torch
 import random
-import faiss
+try:
+    import faiss
+except ImportError:
+    faiss = None
 import numpy as np
 from copy import deepcopy
 from collections import defaultdict
@@ -163,6 +166,8 @@ def conflict(code):
 
 def kmeans(x, ncentroids=10, niter=100):
     verbose = True
+    if faiss is None:
+        raise ImportError("faiss is required when kmeans_init=True; install faiss-cpu or faiss-gpu in the active environment.")
     x = np.array(x, dtype=np.float32)
     d = x.shape[1]
     model = faiss.Kmeans(d, ncentroids, niter=niter, verbose=verbose)
@@ -347,18 +352,20 @@ def convert_config_dict(config: dict) -> dict:
 
 def init_device():
     """
-    Set the visible devices for training. Supports multiple GPUs.
+    Set the device for single-GPU training.
 
     Returns:
         torch.device: The device to use for training.
 
     """
     import torch
-    use_ddp = True if os.environ.get("WORLD_SIZE") else False  # Check if DDP is enabled
+    world_size = int(os.environ.get("WORLD_SIZE", "1"))
+    if world_size != 1:
+        raise RuntimeError("ETEGRec is configured for single-GPU runs only; do not launch it with DDP.")
     if torch.cuda.is_available():
-        return torch.device('cuda'), use_ddp
+        return torch.device('cuda'), False
     else:
-        return torch.device('cpu'), use_ddp
+        raise RuntimeError("CUDA is required for ETEGRec runs; refusing to fall back to CPU.")
 
 
 def get_local_time():

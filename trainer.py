@@ -1,7 +1,6 @@
 import os
 import torch
 import numpy as np
-import torch.distributed as dist
 import torch.nn.functional as F
 from time import time
 from torch import optim
@@ -10,7 +9,6 @@ import json
 import math
 from colorama import init
 from utils import ensure_dir, set_color, get_local_time
-from accelerate import PartialState
 from model import Model
 from transformers import get_linear_schedule_with_warmup, get_constant_schedule_with_warmup
 from transformers.optimization import get_scheduler
@@ -55,9 +53,8 @@ class Trainer(object):
         
         assert self.cycle % self.eval_step == 0, 'cycle should be divisible by eval_step'
 
-        self.state = PartialState()
-        self.world_size = self.state.num_processes
-        self.device = self.state.device
+        self.world_size = 1
+        self.device = self.accelerator.device
         self.all_item_code = None
         self.model_rec.device = self.device
         
@@ -147,18 +144,6 @@ class Trainer(object):
             optimizer = optim.Adam(params, lr=lr)
         return optimizer
 
-    @staticmethod
-    def _gather_tensor(t, local_rank):
-        all_tensors = [torch.empty_like(t) for _ in range(dist.get_world_size())]
-        dist.all_gather(all_tensors, t)
-        all_tensors[local_rank] = t
-        return all_tensors
-
-    @staticmethod
-    def gather_tensors(t, local_rank=None):
-        if local_rank is None:
-            local_rank = dist.get_rank()
-        return torch.cat(Trainer._gather_tensor(t, local_rank))
 
     @staticmethod
     def compute_discrete_contrastive_loss_kl(x_logits, y_logits):
@@ -170,13 +155,9 @@ class Trainer(object):
         return loss
                                           
     @staticmethod
-    def compute_contrastive_loss(query_embeds, semantic_embeds, temperature=0.07, sim="cos", gathered=True):
-        if gathered:
-            gathered_query_embeds = Trainer.gather_tensors(query_embeds)
-            gathered_semantic_embeds = Trainer.gather_tensors(semantic_embeds)
-        else:
-            gathered_query_embeds = query_embeds
-            gathered_semantic_embeds = semantic_embeds
+    def compute_contrastive_loss(query_embeds, semantic_embeds, temperature=0.07, sim="cos", gathered=False):
+        gathered_query_embeds = query_embeds
+        gathered_semantic_embeds = semantic_embeds
 
         if sim=="cos":
             gathered_query_embeds = F.normalize(gathered_query_embeds, dim=-1)
@@ -240,10 +221,7 @@ class Trainer(object):
                 attention_mask = (input_ids != -1).bool() 
                 
                 target_flatten = targets.flatten()
-                if dist.is_initialized():
-                    target_semantic_embs = self.model_rec.module.semantic_embedding(target_flatten)
-                else:
-                    target_semantic_embs = self.model_rec.semantic_embedding(target_flatten)
+                target_semantic_embs = self.model_rec.semantic_embedding(target_flatten)
                 target_recon_embs, _, _, _, target_code_logits = \
                 self.model_id(target_semantic_embs)
 
@@ -259,10 +237,7 @@ class Trainer(object):
                 seq_project_latents = outputs.seq_project_latents
                 dec_latents = outputs.dec_latents
                 
-                if dist.is_initialized():
-                    _, _, _, _, seq_code_logits = self.model_id.module.rq(seq_project_latents)
-                else:
-                    _, _, _, _, seq_code_logits = self.model_id.rq(seq_project_latents)
+                _, _, _, _, seq_code_logits = self.model_id.rq(seq_project_latents)
                 
                 code_loss = F.cross_entropy(logits.view(-1, self.code_num), labels.detach().reshape(-1)) 
                 
@@ -291,12 +266,10 @@ class Trainer(object):
                 self.rec_optimizer.step()
                 self.rec_lr_scheduler.step()
 
-                
-                kl_loss_mean = self.accelerator.gather(kl_loss).mean().item()
-                code_loss_mean = self.accelerator.gather(code_loss).mean().item()
-                dec_cl_loss_mean = self.accelerator.gather(dec_cl_loss).mean().item()
-                
-                loss_mean = self.accelerator.gather(loss).mean().item()
+                kl_loss_mean = kl_loss.detach().item()
+                code_loss_mean = code_loss.detach().item()
+                dec_cl_loss_mean = dec_cl_loss.detach().item()
+                loss_mean = loss.detach().item()
                 loss = dict(
                     loss=loss_mean,
                     kl_loss=kl_loss_mean,
@@ -347,20 +320,14 @@ class Trainer(object):
                 
                 
                 target_flatten = targets.flatten()
-                if dist.is_initialized():
-                    target_semantic_embs = self.model_rec.module.semantic_embedding(target_flatten)
-                else:
-                    target_semantic_embs = self.model_rec.semantic_embedding(target_flatten)
+                target_semantic_embs = self.model_rec.semantic_embedding(target_flatten)
                 target_recon_embs, _, _, _, target_code_logits = \
                 self.model_id(target_semantic_embs)
                 
                 unq_input, unq_index = np.unique(target_flatten.cpu().numpy(), return_index=True)
                 unq_input = torch.tensor(unq_input).to(self.device)
                 unq_index = torch.tensor(unq_index).to(self.device)
-                if dist.is_initialized():
-                    unq_semantic_embs = self.model_rec.module.semantic_embedding(unq_input)
-                else:
-                    unq_semantic_embs = self.model_rec.semantic_embedding(unq_input)
+                unq_semantic_embs = self.model_rec.semantic_embedding(unq_input)
                 unq_recon_embs, commit_loss, _, _, _ = self.model_id(unq_semantic_embs)
 
 
@@ -373,10 +340,7 @@ class Trainer(object):
                 seq_project_latents = outputs.seq_project_latents
                 dec_latents = outputs.dec_latents
                 
-                if dist.is_initialized():
-                    _, _, _, _, seq_code_logits = self.model_id.module.rq(seq_project_latents)
-                else:
-                    _, _, _, _, seq_code_logits = self.model_id.rq(seq_project_latents)
+                _, _, _, _, seq_code_logits = self.model_id.rq(seq_project_latents)
                 
                 
                 code_loss = F.cross_entropy(logits.view(-1, self.code_num), labels.detach().reshape(-1)) 
@@ -420,13 +384,11 @@ class Trainer(object):
                 self.id_optimizer.step()
                 self.id_lr_scheduler.step()
                 
-                
-                vq_loss_mean = self.accelerator.gather(vq_loss).mean().item()
-                code_loss_mean = self.accelerator.gather(code_loss).mean().item()
-                kl_loss_mean = self.accelerator.gather(kl_loss).mean().item()
-                dec_cl_loss_mean = self.accelerator.gather(dec_cl_loss).mean().item()
-                
-                loss_mean = self.accelerator.gather(loss).mean().item()
+                vq_loss_mean = vq_loss.detach().item()
+                code_loss_mean = code_loss.detach().item()
+                kl_loss_mean = kl_loss.detach().item()
+                dec_cl_loss_mean = dec_cl_loss.detach().item()
+                loss_mean = loss.detach().item()
                 loss = dict(
                     loss=loss_mean,
                     vq_loss=vq_loss_mean,
@@ -529,8 +491,7 @@ class Trainer(object):
                 loss_w['dec_cl_loss'] = self.config['rec_dec_cl_loss'] if epoch_idx >= self.warm_epoch else 0
 
                 for name, param in self.model_rec.named_parameters():
-                    semantic_emb_name = 'module.semantic_embedding' if dist.is_initialized() else 'semantic_embedding'
-                    if not name.startswith(semantic_emb_name):
+                    if not name.startswith('semantic_embedding'):
                         param.requires_grad = True
                 for param in self.model_id.parameters():
                     param.requires_grad = False
@@ -590,7 +551,7 @@ class Trainer(object):
 
         model_rec = self.accelerator.unwrap_model(self.model_rec)
         self.rec_optimizer = self._build_optimizer(model_rec, 5e-4, self.weight_decay)
-        train_steps = self.get_train_steps(epochs=100) * self.world_size
+        train_steps = self.get_train_steps(epochs=100)
         self.rec_lr_scheduler = get_scheduler(name='cosine',
                                               optimizer=self.rec_optimizer,
                                               num_warmup_steps=0,
@@ -598,12 +559,8 @@ class Trainer(object):
         self.rec_optimizer, self.rec_lr_scheduler = self.accelerator.prepare(self.rec_optimizer, self.rec_lr_scheduler)
         
         loss_w['code_loss'], loss_w['vq_loss'], loss_w['kl_loss'], loss_w['dec_cl_loss'] = 1, 0, 0, 0
-        if dist.is_initialized():
-            safe_load(self.model_rec.module, self.best_ckpt, verbose=verbose)
-            safe_load(self.model_id.module, f'{self.best_ckpt}.rqvae', verbose=verbose)
-        else:
-            safe_load(self.model_rec, self.best_ckpt, verbose=verbose)
-            safe_load(self.model_id, f'{self.best_ckpt}.rqvae', verbose=verbose)
+        safe_load(self.model_rec, self.best_ckpt, verbose=verbose)
+        safe_load(self.model_id, f'{self.best_ckpt}.rqvae', verbose=verbose)
         all_item_code = self.get_code(epoch_idx=0, verbose=False)
         self.all_item_code = torch.tensor(all_item_code).to(self.device)
 
@@ -674,12 +631,8 @@ class Trainer(object):
 
         if load_best_model:
             ckpt_file = model_file or self.best_ckpt
-            if dist.is_initialized():
-                safe_load(self.model_rec.module, ckpt_file, verbose=verbose)
-                safe_load(self.model_id.module, ckpt_file+'.rqvae', verbose=verbose)
-            else:
-                safe_load(self.model_rec, ckpt_file, verbose=verbose)
-                safe_load(self.model_id, ckpt_file+'.rqvae', verbose=verbose)
+            safe_load(self.model_rec, ckpt_file, verbose=verbose)
+            safe_load(self.model_id, ckpt_file+'.rqvae', verbose=verbose)
 
             code = json.load(open(ckpt_file[:-3]+'.code.json'))
 
@@ -720,15 +673,9 @@ class Trainer(object):
             labels = item_code[labels].contiguous().clone().view(B, -1)
             attention_mask = (input_ids != -1).bool() 
 
-            if dist.is_initialized():
-                preds = self.model_rec.module.generate(input_ids=input_ids, attention_mask=attention_mask, n_return_sequences=10)
-                all_preds, all_labels = self.accelerator.gather_for_metrics((preds, labels))
-                _metrics = self.evaluate(all_preds, all_labels)
-                total += len(all_labels)
-            else:
-                preds = self.model_rec.generate(input_ids=input_ids, attention_mask=attention_mask, n_return_sequences=10)
-                _metrics = self.evaluate(preds, labels)
-                total += len(labels)
+            preds = self.model_rec.generate(input_ids=input_ids, attention_mask=attention_mask, n_return_sequences=10)
+            _metrics = self.evaluate(preds, labels)
+            total += len(labels)
 
             for m in metrics.keys():
                 metrics[m] += _metrics[m]
@@ -742,12 +689,8 @@ class Trainer(object):
     def get_code(self, epoch_idx, verbose=True):
         self.model_rec.eval()
         self.model_id.eval()
-        if dist.is_initialized():
-            all_item_embs = self.model_rec.module.semantic_embedding.weight.data[1:]
-            all_item_prefix = self.model_id.module.get_indices(all_item_embs).detach().cpu().numpy()
-        else:
-            all_item_embs = self.model_rec.semantic_embedding.weight.data[1:]
-            all_item_prefix = self.model_id.get_indices(all_item_embs).detach().cpu().numpy()
+        all_item_embs = self.model_rec.semantic_embedding.weight.data[1:]
+        all_item_prefix = self.model_id.get_indices(all_item_embs).detach().cpu().numpy()
         
 
         if verbose:

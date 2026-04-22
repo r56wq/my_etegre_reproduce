@@ -33,7 +33,8 @@ def load_split_data(config):
     test_seq = transform_token2id_seq(test_inter, item2id)
 
     
-    n_items = len(item2id)
+    # Keep row 0 for padding; item ids are 1-based.
+    n_items = len(item2id) + 1
 
     return item2id, n_items, train_seq, valid_seq, test_seq
     
